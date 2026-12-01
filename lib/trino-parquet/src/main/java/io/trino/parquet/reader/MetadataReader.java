@@ -44,6 +44,7 @@ import org.apache.parquet.schema.PrimitiveType;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetStatistics;
 import static io.trino.parquet.ParquetReaderOptions.DEFAULT_FOOTER_READ_SIZE;
@@ -65,6 +66,9 @@ public final class MetadataReader
     private static final Slice MAGIC = Slices.utf8Slice("PAR1");
     private static final Slice EMAGIC = Slices.utf8Slice("PARE");
     private static final int POST_SCRIPT_SIZE = Integer.BYTES + MAGIC.length();
+    // Decoded Thrift metadata retains object headers, collections, and plaintext statistics
+    // in addition to the serialized footer payload.
+    private static final int DECODED_FOOTER_RETAINED_SIZE_MULTIPLIER = 4;
 
     private MetadataReader() {}
 
@@ -94,6 +98,21 @@ public final class MetadataReader
         requireNonNull(parquetFooterCache, "parquetFooterCache is null");
         requireNonNull(cacheKey, "cacheKey is null");
 
+        // Write validation is caller-specific, so decoded metadata cannot safely be shared
+        // when it is requested. Raw footer cache behavior remains unchanged in that case.
+        if (parquetWriteValidation.isEmpty()) {
+            try {
+                Optional<ParquetMetadata> parquetMetadata = parquetFooterCache.getDecodedFooter(cacheKey);
+                if (parquetMetadata.isPresent()) {
+                    return parquetMetadata.get();
+                }
+            }
+            catch (RuntimeException _) {
+                // Footer cache failures should not affect reads.
+                invalidateParquetFooterCache(parquetFooterCache, cacheKey);
+            }
+        }
+
         try {
             Optional<Slice> footerBytes = parquetFooterCache.get(cacheKey);
             if (footerBytes.isPresent()) {
@@ -113,6 +132,10 @@ public final class MetadataReader
         ParquetMetadata parquetMetadata = parseFooter(dataSource.getId(), dataSource.getEstimatedSize(), footerBytes, parquetWriteValidation, fileDecryptionProperties);
         try {
             parquetFooterCache.put(cacheKey, footerBytes);
+            if (parquetWriteValidation.isEmpty()) {
+                estimateDecodedFooterRetainedSize(footerBytes).ifPresent(estimatedRetainedSize ->
+                        parquetFooterCache.putDecodedFooter(cacheKey, parquetMetadata, estimatedRetainedSize));
+            }
         }
         catch (RuntimeException _) {
             // Footer cache failures should not affect reads.
@@ -177,6 +200,17 @@ public final class MetadataReader
             buffer = dataSource.readTail(completeFooterSize);
         }
         return buffer.slice(buffer.length() - completeFooterSize, completeFooterSize);
+    }
+
+    private static OptionalLong estimateDecodedFooterRetainedSize(Slice footerBytes)
+    {
+        // Serialized bytes are not retained, but their length is a conservative sizing signal.
+        long estimatedRetainedSize = (long) footerBytes.length() * DECODED_FOOTER_RETAINED_SIZE_MULTIPLIER;
+        if (estimatedRetainedSize > Integer.MAX_VALUE) {
+            // EvictableCacheBuilder weighs entries as ints. Do not undercount oversized footers.
+            return OptionalLong.empty();
+        }
+        return OptionalLong.of(estimatedRetainedSize);
     }
 
     private static void invalidateParquetFooterCache(ParquetFooterCache parquetFooterCache, ParquetFooterCacheKey cacheKey)

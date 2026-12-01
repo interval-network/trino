@@ -14,6 +14,7 @@
 package io.trino.parquet.cache;
 
 import io.airlift.slice.Slice;
+import io.trino.parquet.metadata.ParquetMetadata;
 
 import java.io.IOException;
 import java.util.Optional;
@@ -24,6 +25,17 @@ public interface ParquetFooterCache
             throws IOException;
 
     void put(ParquetFooterCacheKey key, Slice footerBytes);
+
+    default Optional<ParquetMetadata> getDecodedFooter(ParquetFooterCacheKey key)
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * Stores decoded metadata with a conservative retained-size estimate. Decoded footers may
+     * contain plaintext statistics and must remain in worker-local memory only.
+     */
+    default void putDecodedFooter(ParquetFooterCacheKey key, ParquetMetadata parquetMetadata, long estimatedRetainedSize) {}
 
     default void invalidate(ParquetFooterCacheKey key) {}
 

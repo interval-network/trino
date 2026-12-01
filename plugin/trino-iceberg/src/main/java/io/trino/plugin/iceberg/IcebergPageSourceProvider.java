@@ -20,6 +20,8 @@ import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 import io.airlift.slice.Slice;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -410,7 +412,8 @@ public class IcebergPageSourceProvider
                 .filter(not(icebergColumns::contains))
                 .forEach(requiredColumns::add);
 
-        Optional<FileDecryptionProperties> parquetFileDecryptionProperties = createParquetFileDecryptionProperties(parquetFileDecryptionData, arePlaintextFilesAllowedForEncryptedTables(session));
+        boolean plaintextFilesAllowed = arePlaintextFilesAllowedForEncryptedTables(session);
+        Optional<FileDecryptionProperties> parquetFileDecryptionProperties = createParquetFileDecryptionProperties(parquetFileDecryptionData, plaintextFilesAllowed);
         ReaderPageSourceWithRowPositions readerPageSourceWithRowPositions = createDataPageSource(
                 session,
                 inputFile,
@@ -429,6 +432,8 @@ public class IcebergPageSourceProvider
                 dataSequenceNumber,
                 fileFirstRowId,
                 memoryContext.newAggregatedMemoryContext(),
+                parquetFileDecryptionData,
+                plaintextFilesAllowed,
                 parquetFileDecryptionProperties);
 
         ConnectorPageSource pageSource = readerPageSourceWithRowPositions.pageSource();
@@ -580,6 +585,7 @@ public class IcebergPageSourceProvider
             TupleDomain<IcebergColumnHandle> tupleDomain,
             AggregatedMemoryContext memoryContext)
     {
+        boolean plaintextFilesAllowed = arePlaintextFilesAllowedForEncryptedTables(session);
         return createDataPageSource(
                 session,
                 fileSystem.newInputFile(Location.of(delete.path()), delete.fileSizeInBytes()),
@@ -598,7 +604,9 @@ public class IcebergPageSourceProvider
                 OptionalLong.empty(),
                 OptionalLong.empty(),
                 memoryContext,
-                createParquetFileDecryptionProperties(delete.parquetFileDecryptionData(), arePlaintextFilesAllowedForEncryptedTables(session)))
+                delete.parquetFileDecryptionData(),
+                plaintextFilesAllowed,
+                createParquetFileDecryptionProperties(delete.parquetFileDecryptionData(), plaintextFilesAllowed))
                 .pageSource();
     }
 
@@ -620,6 +628,8 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
+            Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
+            boolean plaintextFilesAllowed,
             Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
     {
         return switch (fileFormat) {
@@ -671,6 +681,7 @@ public class IcebergPageSourceProvider
                     predicate,
                     fileFormatDataSourceStats,
                     parquetFooterCache,
+                    createParquetFooterCacheKey(inputFile.location().toString(), fileSize, parquetFileDecryptionData, plaintextFilesAllowed),
                     nameMapping,
                     partition,
                     partitionKeys,
@@ -1097,6 +1108,7 @@ public class IcebergPageSourceProvider
             TupleDomain<IcebergColumnHandle> effectivePredicate,
             FileFormatDataSourceStats fileFormatDataSourceStats,
             ParquetFooterCache parquetFooterCache,
+            ParquetFooterCacheKey parquetFooterCacheKey,
             Optional<NameMapping> nameMapping,
             String partition,
             Map<Integer, Optional<String>> partitionKeys,
@@ -1108,7 +1120,7 @@ public class IcebergPageSourceProvider
         ParquetDataSource dataSource = null;
         try {
             dataSource = createDataSource(inputFile, OptionalLong.of(fileSize), options, memoryContext, fileFormatDataSourceStats);
-            ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), parquetFileDecryptionProperties, parquetFooterCache, new ParquetFooterCacheKey(inputFile.location().toString(), fileSize));
+            ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), parquetFileDecryptionProperties, parquetFooterCache, parquetFooterCacheKey);
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
             MessageType fileSchema = fileMetaData.getSchema();
             if (nameMapping.isPresent() && !ParquetSchemaUtil.hasIds(fileSchema)) {
@@ -1309,6 +1321,27 @@ public class IcebergPageSourceProvider
             String message = "Error opening Iceberg split %s (offset=%s, length=%s): %s".formatted(inputFile.location(), start, length, e.getMessage());
             throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, message, e);
         }
+    }
+
+    @VisibleForTesting
+    static ParquetFooterCacheKey createParquetFooterCacheKey(
+            String location,
+            long fileSize,
+            Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
+            boolean plaintextFilesAllowed)
+    {
+        requireNonNull(parquetFileDecryptionData, "parquetFileDecryptionData is null");
+
+        Hasher hasher = Hashing.sha256().newHasher();
+        hasher.putBoolean(parquetFileDecryptionData.isPresent());
+        parquetFileDecryptionData.ifPresent(decryptionData -> hasher
+                .putInt(decryptionData.fileEncryptionKey().length)
+                .putBytes(decryptionData.fileEncryptionKey())
+                .putInt(decryptionData.fileAadPrefix().length)
+                .putBytes(decryptionData.fileAadPrefix()));
+        hasher.putBoolean(plaintextFilesAllowed);
+
+        return new ParquetFooterCacheKey(location, fileSize, Optional.of(hasher.hash().toString()));
     }
 
     @VisibleForTesting
