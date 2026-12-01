@@ -271,8 +271,9 @@ class TestIcebergPageSourceProvider
                 cache,
                 key);
 
-        // Returning the cached instance proves the hit did not call parseFooter again.
-        assertThat(hitMetadata).isSameAs(missMetadata);
+        // A hit reconstructs split-local decryption state without re-reading or decoding the footer.
+        assertThat(hitMetadata).isNotSameAs(missMetadata);
+        assertThat(hitMetadata.getParquetMetadata()).isSameAs(missMetadata.getParquetMetadata());
         assertThat(hitDataSource.tailReadLengths).isEmpty();
     }
 
@@ -297,9 +298,9 @@ class TestIcebergPageSourceProvider
                 parquetBytes.length(),
                 Optional.of(decryptionData),
                 false);
-        cache.putDecodedFooter(key, metadata, 1);
+        cache.putDecodedFooter(key, metadata.getParquetMetadata(), 1);
 
-        assertThat(cache.getDecodedFooter(key)).containsSame(metadata);
+        assertThat(cache.getDecodedFooter(key)).containsSame(metadata.getParquetMetadata());
         assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
                 "file:///data.parquet",
                 parquetBytes.length(),

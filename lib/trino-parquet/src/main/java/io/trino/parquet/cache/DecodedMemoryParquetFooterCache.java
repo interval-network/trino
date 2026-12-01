@@ -17,7 +17,7 @@ import com.google.common.cache.Cache;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.cache.EvictableCacheBuilder;
-import io.trino.parquet.metadata.ParquetMetadata;
+import org.apache.parquet.format.FileMetaData;
 
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
@@ -54,25 +54,25 @@ public class DecodedMemoryParquetFooterCache
     public void put(ParquetFooterCacheKey key, Slice footerBytes) {}
 
     @Override
-    public Optional<ParquetMetadata> getDecodedFooter(ParquetFooterCacheKey key)
+    public Optional<FileMetaData> getDecodedFooter(ParquetFooterCacheKey key)
     {
         Entry entry = cache.getIfPresent(key);
         if (entry == null) {
             return Optional.empty();
         }
-        return Optional.of(entry.parquetMetadata());
+        return Optional.of(entry.fileMetaData());
     }
 
     @Override
-    public void putDecodedFooter(ParquetFooterCacheKey key, ParquetMetadata parquetMetadata, long estimatedRetainedSize)
+    public void putDecodedFooter(ParquetFooterCacheKey key, FileMetaData fileMetaData, long estimatedRetainedSize)
     {
-        requireNonNull(parquetMetadata, "parquetMetadata is null");
+        requireNonNull(fileMetaData, "fileMetaData is null");
         if (estimatedRetainedSize > maxSizeInBytes || estimatedRetainedSize > Integer.MAX_VALUE) {
             return;
         }
         try {
             // Do not replace a footer another split already decoded.
-            cache.get(key, () -> new Entry(parquetMetadata, estimatedRetainedSize));
+            cache.get(key, () -> new Entry(fileMetaData, estimatedRetainedSize));
         }
         catch (ExecutionException e) {
             throw new RuntimeException(e);
@@ -85,11 +85,11 @@ public class DecodedMemoryParquetFooterCache
         cache.invalidate(key);
     }
 
-    private record Entry(ParquetMetadata parquetMetadata, long estimatedRetainedSize)
+    private record Entry(FileMetaData fileMetaData, long estimatedRetainedSize)
     {
         private Entry
         {
-            requireNonNull(parquetMetadata, "parquetMetadata is null");
+            requireNonNull(fileMetaData, "fileMetaData is null");
             if (estimatedRetainedSize < 0) {
                 throw new IllegalArgumentException("estimatedRetainedSize is negative");
             }

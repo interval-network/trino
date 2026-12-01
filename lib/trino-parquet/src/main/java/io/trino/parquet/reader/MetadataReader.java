@@ -102,9 +102,9 @@ public final class MetadataReader
         // when it is requested. Raw footer cache behavior remains unchanged in that case.
         if (parquetWriteValidation.isEmpty()) {
             try {
-                Optional<ParquetMetadata> parquetMetadata = parquetFooterCache.getDecodedFooter(cacheKey);
-                if (parquetMetadata.isPresent()) {
-                    return parquetMetadata.get();
+                Optional<FileMetaData> fileMetaData = parquetFooterCache.getDecodedFooter(cacheKey);
+                if (fileMetaData.isPresent()) {
+                    return createParquetMetadata(dataSource.getId(), fileMetaData.get(), fileDecryptionProperties);
                 }
             }
             catch (RuntimeException _) {
@@ -134,7 +134,7 @@ public final class MetadataReader
             parquetFooterCache.put(cacheKey, footerBytes);
             if (parquetWriteValidation.isEmpty()) {
                 estimateDecodedFooterRetainedSize(footerBytes).ifPresent(estimatedRetainedSize ->
-                        parquetFooterCache.putDecodedFooter(cacheKey, parquetMetadata, estimatedRetainedSize));
+                        parquetFooterCache.putDecodedFooter(cacheKey, parquetMetadata.getParquetMetadata(), estimatedRetainedSize));
             }
         }
         catch (RuntimeException _) {
@@ -221,6 +221,21 @@ public final class MetadataReader
         catch (RuntimeException _) {
             // Footer cache failures should not affect reads.
         }
+    }
+
+    private static ParquetMetadata createParquetMetadata(ParquetDataSourceId dataSourceId, FileMetaData fileMetaData, Optional<FileDecryptionProperties> fileDecryptionProperties)
+            throws ParquetCorruptionException
+    {
+        Optional<FileDecryptionContext> decryptionContext = Optional.empty();
+        if (fileMetaData.isSetEncryption_algorithm()) {
+            validateParquetCrypto(fileDecryptionProperties.isPresent(), dataSourceId, "fileDecryptionProperties cannot be null for encrypted metadata");
+            decryptionContext = Optional.of(new FileDecryptionContext(
+                    dataSourceId,
+                    fileDecryptionProperties.get(),
+                    fileMetaData.getEncryption_algorithm(),
+                    Optional.ofNullable(fileMetaData.getFooter_signing_key_metadata())));
+        }
+        return new ParquetMetadata(fileMetaData, dataSourceId, decryptionContext);
     }
 
     public static ParquetMetadata parseFooter(
