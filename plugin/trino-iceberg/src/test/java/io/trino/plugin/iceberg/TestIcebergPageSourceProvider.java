@@ -28,6 +28,7 @@ import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.cache.DecodedMemoryParquetFooterCache;
+import io.trino.parquet.cache.DecodedParquetFooter;
 import io.trino.parquet.cache.MemoryParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
@@ -298,13 +299,19 @@ class TestIcebergPageSourceProvider
                 parquetBytes.length(),
                 Optional.of(decryptionData),
                 false);
-        cache.putDecodedFooter(key, metadata.getParquetMetadata(), 1);
+        DecodedParquetFooter decodedFooter = new DecodedParquetFooter(metadata.getParquetMetadata(), Optional.empty(), Optional.empty());
+        cache.putDecodedFooter(key, decodedFooter, 1);
 
-        assertThat(cache.getDecodedFooter(key)).containsSame(metadata.getParquetMetadata());
+        assertThat(cache.getDecodedFooter(key)).containsSame(decodedFooter);
         assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
                 "file:///data.parquet",
                 parquetBytes.length(),
                 Optional.of(new ParquetFileDecryptionData(new byte[] {7, 8, 9}, new byte[] {4, 5, 6})),
+                false))).isEmpty();
+        assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
+                "file:///data.parquet",
+                parquetBytes.length(),
+                Optional.of(new ParquetFileDecryptionData(new byte[] {1, 2, 3}, new byte[] {7, 8, 9})),
                 false))).isEmpty();
         assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
                 "file:///data.parquet",

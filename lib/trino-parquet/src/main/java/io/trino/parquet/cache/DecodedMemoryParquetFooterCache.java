@@ -17,7 +17,6 @@ import com.google.common.cache.Cache;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.cache.EvictableCacheBuilder;
-import org.apache.parquet.format.FileMetaData;
 
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
@@ -54,25 +53,25 @@ public class DecodedMemoryParquetFooterCache
     public void put(ParquetFooterCacheKey key, Slice footerBytes) {}
 
     @Override
-    public Optional<FileMetaData> getDecodedFooter(ParquetFooterCacheKey key)
+    public Optional<DecodedParquetFooter> getDecodedFooter(ParquetFooterCacheKey key)
     {
         Entry entry = cache.getIfPresent(key);
         if (entry == null) {
             return Optional.empty();
         }
-        return Optional.of(entry.fileMetaData());
+        return Optional.of(entry.decodedFooter());
     }
 
     @Override
-    public void putDecodedFooter(ParquetFooterCacheKey key, FileMetaData fileMetaData, long estimatedRetainedSize)
+    public void putDecodedFooter(ParquetFooterCacheKey key, DecodedParquetFooter decodedFooter, long estimatedRetainedSize)
     {
-        requireNonNull(fileMetaData, "fileMetaData is null");
+        requireNonNull(decodedFooter, "decodedFooter is null");
         if (estimatedRetainedSize > maxSizeInBytes || estimatedRetainedSize > Integer.MAX_VALUE) {
             return;
         }
         try {
             // Do not replace a footer another split already decoded.
-            cache.get(key, () -> new Entry(fileMetaData, estimatedRetainedSize));
+            cache.get(key, () -> new Entry(decodedFooter, estimatedRetainedSize));
         }
         catch (ExecutionException e) {
             throw new RuntimeException(e);
@@ -85,11 +84,11 @@ public class DecodedMemoryParquetFooterCache
         cache.invalidate(key);
     }
 
-    private record Entry(FileMetaData fileMetaData, long estimatedRetainedSize)
+    private record Entry(DecodedParquetFooter decodedFooter, long estimatedRetainedSize)
     {
         private Entry
         {
-            requireNonNull(fileMetaData, "fileMetaData is null");
+            requireNonNull(decodedFooter, "decodedFooter is null");
             if (estimatedRetainedSize < 0) {
                 throw new IllegalArgumentException("estimatedRetainedSize is negative");
             }
