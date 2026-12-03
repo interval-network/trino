@@ -27,6 +27,8 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.cache.DecodedMemoryParquetFooterCache;
+import io.trino.parquet.cache.DecodedParquetFooter;
 import io.trino.parquet.cache.MemoryParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
@@ -39,6 +41,7 @@ import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
+import io.trino.plugin.iceberg.IcebergSplit.ParquetFileDecryptionData;
 import io.trino.plugin.iceberg.delete.DeleteFile;
 import io.trino.plugin.iceberg.encryption.DefaultEncryptionManagerFactory;
 import io.trino.plugin.iceberg.encryption.IcebergEncryptionConfig;
@@ -71,6 +74,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 import static io.airlift.units.DataSize.Unit.BYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -78,6 +82,9 @@ import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
+import static io.trino.plugin.iceberg.ParquetFooterCacheType.DECODED_MEMORY;
+import static io.trino.plugin.iceberg.ParquetFooterCacheType.MEMORY;
+import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
@@ -214,7 +221,108 @@ class TestIcebergPageSourceProvider
         assertThat(cache.gets).isEqualTo(2);
         assertThat(cache.puts).isEqualTo(1);
         assertThat(hitDataSource.tailReadLengths).isEmpty();
+        // MEMORY retains upstream byte-cache behavior: it avoids the read but still parses the footer.
+        assertThat(hitMetadata).isNotSameAs(missMetadata);
         assertThat(hitMetadata.getBlocks()).hasSameSizeAs(missMetadata.getBlocks());
+    }
+
+    @Test
+    void testParquetFooterCacheTypes()
+            throws IOException
+    {
+        ParquetFooterCacheKey key = new ParquetFooterCacheKey("file:///data.parquet", 1);
+
+        ParquetFooterCache none = IcebergModule.createParquetFooterCache(new IcebergConfig().setParquetFooterCacheType(NONE));
+        none.put(key, Slices.allocate(1));
+        assertThat(none.get(key)).isEmpty();
+
+        ParquetFooterCache memory = IcebergModule.createParquetFooterCache(new IcebergConfig().setParquetFooterCacheType(MEMORY));
+        memory.put(key, Slices.allocate(1));
+        assertThat(memory.get(key)).isPresent();
+
+        assertThat(IcebergModule.createParquetFooterCache(new IcebergConfig().setParquetFooterCacheType(DECODED_MEMORY)))
+                .isInstanceOf(DecodedMemoryParquetFooterCache.class);
+    }
+
+    @Test
+    void testDecodedMemoryParquetFooterCacheHitAvoidsFooterParse()
+            throws IOException
+    {
+        Slice parquetBytes = writeParquetFile(
+                ParquetWriterOptions.builder().build(),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of("regionkey"),
+                ImmutableList.of(new Page(createBigintBlock(1L, 2L, 3L))));
+        ParquetFooterCacheKey key = new ParquetFooterCacheKey("file:///data.parquet", parquetBytes.length());
+        DecodedMemoryParquetFooterCache cache = new DecodedMemoryParquetFooterCache(DataSize.of(1, MEGABYTE));
+
+        ParquetMetadata missMetadata = MetadataReader.readFooter(
+                new RecordingParquetDataSource(parquetBytes),
+                PARQUET_READER_CONFIG.toParquetReaderOptions(),
+                Optional.empty(),
+                Optional.empty(),
+                cache,
+                key);
+        RecordingParquetDataSource hitDataSource = new RecordingParquetDataSource(parquetBytes);
+        ParquetMetadata hitMetadata = MetadataReader.readFooter(
+                hitDataSource,
+                PARQUET_READER_CONFIG.toParquetReaderOptions(),
+                Optional.empty(),
+                Optional.empty(),
+                cache,
+                key);
+
+        // A hit reconstructs split-local decryption state without re-reading or decoding the footer.
+        assertThat(hitMetadata).isNotSameAs(missMetadata);
+        assertThat(hitMetadata.getParquetMetadata()).isSameAs(missMetadata.getParquetMetadata());
+        assertThat(hitDataSource.tailReadLengths).isEmpty();
+    }
+
+    @Test
+    void testDecodedParquetFooterCacheKeySeparatesDecryptionContextPlaintextPolicyAndFileSize()
+            throws IOException
+    {
+        Slice parquetBytes = writeParquetFile(
+                ParquetWriterOptions.builder().build(),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of("regionkey"),
+                ImmutableList.of(new Page(createBigintBlock(1L, 2L, 3L))));
+        ParquetMetadata metadata = MetadataReader.readFooter(
+                new RecordingParquetDataSource(parquetBytes),
+                PARQUET_READER_CONFIG.toParquetReaderOptions(),
+                Optional.empty(),
+                Optional.empty());
+        DecodedMemoryParquetFooterCache cache = new DecodedMemoryParquetFooterCache(DataSize.of(1, BYTE));
+        ParquetFileDecryptionData decryptionData = new ParquetFileDecryptionData(new byte[] {1, 2, 3}, new byte[] {4, 5, 6});
+        ParquetFooterCacheKey key = IcebergPageSourceProvider.createParquetFooterCacheKey(
+                "file:///data.parquet",
+                parquetBytes.length(),
+                Optional.of(decryptionData),
+                false);
+        DecodedParquetFooter decodedFooter = new DecodedParquetFooter(metadata.getParquetMetadata(), Optional.empty(), Optional.empty());
+        cache.putDecodedFooter(key, decodedFooter, 1);
+
+        assertThat(cache.getDecodedFooter(key)).containsSame(decodedFooter);
+        assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
+                "file:///data.parquet",
+                parquetBytes.length(),
+                Optional.of(new ParquetFileDecryptionData(new byte[] {7, 8, 9}, new byte[] {4, 5, 6})),
+                false))).isEmpty();
+        assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
+                "file:///data.parquet",
+                parquetBytes.length(),
+                Optional.of(new ParquetFileDecryptionData(new byte[] {1, 2, 3}, new byte[] {7, 8, 9})),
+                false))).isEmpty();
+        assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
+                "file:///data.parquet",
+                parquetBytes.length(),
+                Optional.of(decryptionData),
+                true))).isEmpty();
+        assertThat(cache.getDecodedFooter(IcebergPageSourceProvider.createParquetFooterCacheKey(
+                "file:///data.parquet",
+                parquetBytes.length() + 1,
+                Optional.of(decryptionData),
+                false))).isEmpty();
     }
 
     @Test

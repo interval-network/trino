@@ -15,12 +15,19 @@ package io.trino.parquet.crypto;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.DataSize;
 import io.trino.parquet.Column;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.ParquetWriteValidation.ParquetWriteValidationBuilder;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.cache.DecodedMemoryParquetFooterCache;
+import io.trino.parquet.cache.DecodedParquetFooter;
+import io.trino.parquet.cache.ParquetFooterCacheKey;
+import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.FileParquetDataSource;
 import io.trino.parquet.reader.MetadataReader;
@@ -54,21 +61,29 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static java.lang.Math.toIntExact;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.Files.createTempFile;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.parquet.hadoop.ParquetFileWriter.Mode.OVERWRITE;
 import static org.apache.parquet.hadoop.metadata.CompressionCodecName.SNAPPY;
 import static org.apache.parquet.hadoop.metadata.CompressionCodecName.UNCOMPRESSED;
@@ -92,6 +107,9 @@ public final class TestParquetEncryption
     private static final byte[] KEY_AGE = "colKeyIs16ByteA?".getBytes(UTF_8);
     private static final byte[] KEY_ID = "colKeyIs16ByteB?".getBytes(UTF_8);
     private static final byte[] KEY_FOOT = "footKeyIs16Byte?".getBytes(UTF_8);
+
+    private static final byte[] FOOTER_KEY_METADATA = "test-footer-key-metadata".getBytes(UTF_8);
+    private static final byte[] AAD_PREFIX = "test-aad-prefix".getBytes(UTF_8);
 
     // one‑column schema
     private static final MessageType AGE_SCHEMA =
@@ -606,6 +624,253 @@ public final class TestParquetEncryption
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void decodedFooterCacheRoundTrip(boolean encryptFooter, boolean columnEncryptedWithFooterKey)
+            throws IOException
+    {
+        File file = createTempFile("pme-decoded-cache", ".parquet").toFile();
+        file.deleteOnExit();
+        writeSingleColumnFile(file, false, encryptFooter, columnEncryptedWithFooterKey, Optional.of(AAD_PREFIX), () -> range(0, 100), OptionalInt.empty(), OptionalInt.empty());
+        try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
+            input.seek(input.length() - 4);
+            byte[] magic = new byte[4];
+            input.readFully(magic);
+            assertThat(new String(magic, UTF_8)).isEqualTo(encryptFooter ? "PARE" : "PAR1");
+        }
+
+        CountingDecodedFooterCache cache = new CountingDecodedFooterCache();
+        ParquetFooterCacheKey key = new ParquetFooterCacheKey(file.getPath(), file.length());
+        ParquetMetadata miss;
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            miss = MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(cacheDecryptionProperties(true)), cache, key);
+            assertThat(source.getReadBytes()).isPositive();
+            assertThat(miss.getParquetMetadata().isSetEncryption_algorithm()).isEqualTo(!encryptFooter);
+            assertThat(readValues(source, miss, miss.getBlocks())).isEqualTo(range(0, 100));
+        }
+        assertThat(cache.puts.get()).isEqualTo(1);
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            assertThat(cache.estimatedRetainedSize).isEqualTo(4L * MetadataReader.readFooterBytes(source, ParquetReaderOptions.defaultOptions()).length());
+        }
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            ParquetMetadata hit = MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(cacheDecryptionProperties(true)), cache, key);
+            assertThat(source.getReadBytes()).isZero();
+            assertThat(hit).isNotSameAs(miss);
+            assertThat(hit.getDecryptionContext()).isPresent();
+            assertThat(hit.getDecryptionContext().orElseThrow()).isNotSameAs(miss.getDecryptionContext().orElseThrow());
+            assertThat(hit.getParquetMetadata()).isEqualTo(miss.getParquetMetadata());
+            assertThat(readValues(source, hit, hit.getBlocks())).isEqualTo(range(0, 100));
+        }
+        assertThat(cache.hits.get()).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentDecodedFooterCacheReads()
+            throws Exception
+    {
+        File file = createTempFile("pme-concurrent-cache", ".parquet").toFile();
+        file.deleteOnExit();
+        writeSingleColumnFile(file, false, true, true, Optional.of(AAD_PREFIX), () -> range(0, 2000), OptionalInt.of(1024), OptionalInt.of(128));
+        CountingDecodedFooterCache cache = new CountingDecodedFooterCache();
+        ParquetFooterCacheKey key = new ParquetFooterCacheKey(file.getPath(), file.length());
+        ParquetMetadata miss;
+        List<BlockMetadata> blocks;
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            miss = MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(cacheDecryptionProperties(true)), cache, key);
+            blocks = miss.getBlocks();
+            assertThat(blocks).hasSizeGreaterThan(1);
+        }
+
+        int threads = 8;
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        List<ParquetMetadata> results = new ArrayList<>();
+        try (var executor = Executors.newFixedThreadPool(threads)) {
+            List<Future<ParquetMetadata>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                BlockMetadata expected = blocks.get(i % blocks.size());
+                futures.add(executor.submit(() -> {
+                    barrier.await(30, SECONDS);
+                    try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+                        ParquetMetadata metadata = MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(cacheDecryptionProperties(true)), cache, key);
+                        assertThat(source.getReadBytes()).isZero();
+                        barrier.await(30, SECONDS);
+                        List<BlockMetadata> split = metadata.getBlocks(expected.columns().getFirst().getStartingPos(), 1);
+                        assertThat(split).hasSize(1);
+                        assertThat(split.getFirst().rowCount()).isEqualTo(expected.rowCount());
+                        assertThat(readValues(source, metadata, split)).isEqualTo(range(toIntExact(expected.fileRowCountOffset()), toIntExact(expected.fileRowCountOffset() + expected.rowCount())));
+                        return metadata;
+                    }
+                }));
+            }
+            for (Future<ParquetMetadata> future : futures) {
+                results.add(future.get(60, SECONDS));
+            }
+        }
+        assertThat(results).doesNotHaveDuplicates().doesNotContain(miss);
+        assertThat(results.stream().map(metadata -> metadata.getDecryptionContext().orElseThrow()).toList())
+                .doesNotHaveDuplicates()
+                .doesNotContain(miss.getDecryptionContext().orElseThrow());
+        assertThat(cache.hits.get()).isEqualTo(threads);
+        assertThat(cache.puts.get()).isEqualTo(1);
+    }
+
+    @Test
+    void decodedFooterCacheBypassesWriteValidation()
+            throws IOException
+    {
+        File file = createTempFile("pme-validation-cache", ".parquet").toFile();
+        file.deleteOnExit();
+        writeSingleColumnFile(file, false, true, true, Optional.of(AAD_PREFIX), () -> range(0, 100), OptionalInt.empty(), OptionalInt.empty());
+        CountingDecodedFooterCache cache = new CountingDecodedFooterCache();
+        ParquetFooterCacheKey key = new ParquetFooterCacheKey(file.getPath(), file.length());
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            // Populate first, so an accidental lookup would return a hit.
+            MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(cacheDecryptionProperties(true)), cache, key);
+        }
+        int gets = cache.gets.get();
+        int puts = cache.puts.get();
+        ParquetWriteValidationBuilder validation = new ParquetWriteValidationBuilder(ImmutableList.of(INTEGER), ImmutableList.of("age"));
+        validation.setCreatedBy("test");
+        validation.setColumns(AGE_SCHEMA.getColumns());
+        validation.setRowGroups(ImmutableList.of());
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.of(validation.build()), Optional.of(cacheDecryptionProperties(true)), cache, key);
+            assertThat(source.getReadBytes()).isPositive();
+        }
+        validation.setColumns(TWO_COL_SCHEMA.getColumns());
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            assertThatThrownBy(() -> MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.of(validation.build()), Optional.of(cacheDecryptionProperties(true)), cache, key))
+                    .hasMessageContaining("expected");
+        }
+        assertThat(cache.gets.get()).isEqualTo(gets);
+        assertThat(cache.puts.get()).isEqualTo(puts);
+    }
+
+    @Test
+    void unverifiedPlaintextFooterIsNotCached()
+            throws IOException
+    {
+        File file = createTempFile("pme-signature-cache", ".parquet").toFile();
+        file.deleteOnExit();
+        writeSingleColumnFile(file, false, false, false, Optional.of(AAD_PREFIX), () -> range(0, 100), OptionalInt.empty(), OptionalInt.empty());
+        // Corrupt only the signature, leaving Thrift metadata readable without verification.
+        try (RandomAccessFile output = new RandomAccessFile(file, "rw")) {
+            long offset = output.length() - 9;
+            output.seek(offset);
+            int value = output.read();
+            output.seek(offset);
+            output.write(value ^ 1);
+        }
+        CountingDecodedFooterCache cache = new CountingDecodedFooterCache();
+        ParquetFooterCacheKey key = new ParquetFooterCacheKey(file.getPath(), file.length());
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(cacheDecryptionProperties(false)), cache, key);
+        }
+        assertThat(cache.gets.get()).isZero();
+        assertThat(cache.puts.get()).isZero();
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            // No properties also means the plaintext footer signature is not verified.
+            MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.empty(), cache, key);
+        }
+        assertThat(cache.puts.get()).isZero();
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions())) {
+            assertThatThrownBy(() -> MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(cacheDecryptionProperties(true)), cache, key))
+                    .isInstanceOf(ParquetCryptoException.class)
+                    .hasMessageContaining("Signature mismatch");
+        }
+    }
+
+    private static FileDecryptionProperties cacheDecryptionProperties(boolean checkFooterIntegrity)
+    {
+        return FileDecryptionProperties.builder()
+                .withKeyRetriever(new DecryptionKeyRetriever()
+                {
+                    @Override
+                    public Optional<byte[]> getFooterKey(Optional<byte[]> keyMetadata)
+                    {
+                        assertThat(keyMetadata).isPresent();
+                        assertThat(keyMetadata.orElseThrow()).isEqualTo(FOOTER_KEY_METADATA);
+                        return Optional.of(KEY_FOOT);
+                    }
+
+                    @Override
+                    public Optional<byte[]> getColumnKey(ColumnPath path, Optional<byte[]> keyMetadata)
+                    {
+                        assertThat(path).isEqualTo(AGE_PATH);
+                        return Optional.of(KEY_AGE);
+                    }
+                })
+                .withAadPrefix(AAD_PREFIX)
+                .withCheckFooterIntegrity(checkFooterIntegrity)
+                .build();
+    }
+
+    private static List<Integer> readValues(ParquetDataSource source, ParquetMetadata metadata, List<BlockMetadata> blocks)
+            throws IOException
+    {
+        ColumnDescriptor descriptor = AGE_SCHEMA.getColumns().getFirst();
+        ImmutableList.Builder<RowGroupInfo> groups = ImmutableList.builder();
+        for (BlockMetadata block : blocks) {
+            groups.add(new RowGroupInfo(PrunedBlockMetadata.createPrunedColumnsMetadata(block, source.getId(), ImmutableMap.of(ImmutableList.of("age"), descriptor)), block.fileRowCountOffset(), Optional.empty()));
+        }
+        try (ParquetReader reader = new ParquetReader(
+                Optional.ofNullable(metadata.getFileMetaData().getCreatedBy()),
+                ImmutableList.of(new Column("age", new PrimitiveField(INTEGER, true, descriptor, 0))),
+                false,
+                groups.build(),
+                source,
+                UTC,
+                newSimpleAggregatedMemoryContext(),
+                ParquetReaderOptions.defaultOptions(),
+                RuntimeException::new,
+                Optional.empty(),
+                Optional.empty(),
+                metadata.getDecryptionContext())) {
+            ImmutableList.Builder<Integer> values = ImmutableList.builder();
+            SourcePage page;
+            while ((page = reader.nextPage()) != null) {
+                Block block = page.getBlock(0);
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    values.add(INTEGER.getInt(block, position));
+                }
+            }
+            return values.build();
+        }
+    }
+
+    private static final class CountingDecodedFooterCache
+            extends DecodedMemoryParquetFooterCache
+    {
+        private final AtomicInteger gets = new AtomicInteger();
+        private final AtomicInteger hits = new AtomicInteger();
+        private final AtomicInteger puts = new AtomicInteger();
+        private volatile long estimatedRetainedSize;
+
+        public CountingDecodedFooterCache()
+        {
+            super(DataSize.of(1, MEGABYTE));
+        }
+
+        @Override
+        public Optional<DecodedParquetFooter> getDecodedFooter(ParquetFooterCacheKey key)
+        {
+            gets.incrementAndGet();
+            Optional<DecodedParquetFooter> result = super.getDecodedFooter(key);
+            if (result.isPresent()) {
+                hits.incrementAndGet();
+            }
+            return result;
+        }
+
+        @Override
+        public void putDecodedFooter(ParquetFooterCacheKey key, DecodedParquetFooter footer, long estimatedRetainedSize)
+        {
+            puts.incrementAndGet();
+            this.estimatedRetainedSize = estimatedRetainedSize;
+            super.putDecodedFooter(key, footer, estimatedRetainedSize);
+        }
+    }
+
     /**
      * Single‑column writer with knobs.
      */
@@ -636,6 +901,7 @@ public final class TestParquetEncryption
         ColumnEncryptionProperties ageEncryption = ageEncryptionBuilder.build();
 
         FileEncryptionProperties.Builder fileEncryption = FileEncryptionProperties.builder(KEY_FOOT)
+                .withFooterKeyMetadata(FOOTER_KEY_METADATA)
                 .withAlgorithm(ParquetCipher.AES_GCM_CTR_V1)
                 .withEncryptedColumns(ImmutableMap.of(AGE_PATH, ageEncryption));
 

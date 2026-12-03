@@ -25,6 +25,17 @@ public interface ParquetFooterCache
 
     void put(ParquetFooterCacheKey key, Slice footerBytes);
 
+    default Optional<DecodedParquetFooter> getDecodedFooter(ParquetFooterCacheKey key)
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * Stores decoded metadata with a conservative retained-size estimate. Decoded footers may
+     * contain plaintext statistics and must remain in worker-local memory only.
+     */
+    default void putDecodedFooter(ParquetFooterCacheKey key, DecodedParquetFooter decodedFooter, long estimatedRetainedSize) {}
+
     default void invalidate(ParquetFooterCacheKey key) {}
 
     static ParquetFooterCache noop()

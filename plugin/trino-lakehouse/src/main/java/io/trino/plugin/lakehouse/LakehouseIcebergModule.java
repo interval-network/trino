@@ -21,6 +21,7 @@ import com.google.inject.Singleton;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.RawHiveMetastoreFactory;
+import io.trino.parquet.cache.DecodedMemoryParquetFooterCache;
 import io.trino.parquet.cache.MemoryParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.plugin.hive.metastore.MetastoreTypeConfig;
@@ -103,6 +104,7 @@ public class LakehouseIcebergModule
         return switch (config.getParquetFooterCacheType()) {
             case NONE -> ParquetFooterCache.noop();
             case MEMORY -> new MemoryParquetFooterCache(config.getParquetFooterCacheMemoryMaxSize());
+            case DECODED_MEMORY -> new DecodedMemoryParquetFooterCache(config.getParquetFooterCacheMemoryMaxSize());
         };
     }
 }
