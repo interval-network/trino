@@ -13,12 +13,20 @@
  */
 package io.trino.parquet.cache;
 
+import java.util.Optional;
+
 import static java.util.Objects.requireNonNull;
 
-public record ParquetFooterCacheKey(String location, long fileSize)
+public record ParquetFooterCacheKey(String location, long fileSize, Optional<String> decryptionContext)
 {
+    public ParquetFooterCacheKey(String location, long fileSize)
+    {
+        this(location, fileSize, Optional.empty());
+    }
+
     public ParquetFooterCacheKey
     {
         requireNonNull(location, "location is null");
+        requireNonNull(decryptionContext, "decryptionContext is null");
     }
 }

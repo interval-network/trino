@@ -36,7 +36,7 @@ import static io.trino.plugin.iceberg.CatalogType.GLUE;
 import static io.trino.plugin.iceberg.CatalogType.HIVE_METASTORE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
-import static io.trino.plugin.iceberg.ParquetFooterCacheType.MEMORY;
+import static io.trino.plugin.iceberg.ParquetFooterCacheType.DECODED_MEMORY;
 import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
 import static java.util.concurrent.TimeUnit.DAYS;
 import static java.util.concurrent.TimeUnit.HOURS;
@@ -141,7 +141,7 @@ public class TestIcebergConfig
                 .put("iceberg.metadata.parallelism", "10")
                 .put("iceberg.bucket-execution", "false")
                 .put("iceberg.equality-deletes-blocks-hash-enabled", "false")
-                .put("iceberg.parquet-footer-cache.type", "MEMORY")
+                .put("iceberg.parquet-footer-cache.type", "DECODED_MEMORY")
                 .put("iceberg.parquet-footer-cache.memory.max-size", "42MB")
                 .buildOrThrow();
 
@@ -189,7 +189,7 @@ public class TestIcebergConfig
                 .setMetadataParallelism(10)
                 .setBucketExecutionEnabled(false)
                 .setEqualityDeletesBlocksHashEnabled(false)
-                .setParquetFooterCacheType(MEMORY)
+                .setParquetFooterCacheType(DECODED_MEMORY)
                 .setParquetFooterCacheMemoryMaxSize(DataSize.of(42, MEGABYTE));
 
         assertFullMapping(properties, expected);

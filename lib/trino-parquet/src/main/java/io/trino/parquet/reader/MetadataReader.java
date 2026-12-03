@@ -23,6 +23,7 @@ import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
+import io.trino.parquet.cache.DecodedParquetFooter;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
 import io.trino.parquet.crypto.AesCipherUtils;
@@ -35,6 +36,7 @@ import io.trino.parquet.metadata.ParquetMetadata;
 import org.apache.parquet.CorruptStatistics;
 import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.format.BlockCipher.Decryptor;
+import org.apache.parquet.format.EncryptionAlgorithm;
 import org.apache.parquet.format.FileCryptoMetaData;
 import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.Statistics;
@@ -44,6 +46,7 @@ import org.apache.parquet.schema.PrimitiveType;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetStatistics;
 import static io.trino.parquet.ParquetReaderOptions.DEFAULT_FOOTER_READ_SIZE;
@@ -65,6 +68,9 @@ public final class MetadataReader
     private static final Slice MAGIC = Slices.utf8Slice("PAR1");
     private static final Slice EMAGIC = Slices.utf8Slice("PARE");
     private static final int POST_SCRIPT_SIZE = Integer.BYTES + MAGIC.length();
+    // Decoded Thrift metadata retains object headers, collections, and plaintext statistics
+    // in addition to the serialized footer payload.
+    private static final int DECODED_FOOTER_RETAINED_SIZE_MULTIPLIER = 4;
 
     private MetadataReader() {}
 
@@ -94,6 +100,26 @@ public final class MetadataReader
         requireNonNull(parquetFooterCache, "parquetFooterCache is null");
         requireNonNull(cacheKey, "cacheKey is null");
 
+        // Write validation is caller-specific. Also, checkFooterIntegrity is not part of the
+        // cache key: never reuse or publish decoded metadata when verification is disabled.
+        // With verification enabled, the miss authenticates the footer using the file key and
+        // AAD prefix hashed into the key, so the signature need not be verified again on a hit.
+        // Raw footer cache behavior is unchanged; it repeats all parsing and validation.
+        boolean useDecodedCache = parquetWriteValidation.isEmpty()
+                && fileDecryptionProperties.map(FileDecryptionProperties::isCheckFooterIntegrity).orElse(true);
+        if (useDecodedCache) {
+            try {
+                Optional<DecodedParquetFooter> decodedFooter = parquetFooterCache.getDecodedFooter(cacheKey);
+                if (decodedFooter.isPresent() && (decodedFooter.get().encryptionAlgorithm().isEmpty() || fileDecryptionProperties.isPresent())) {
+                    return createParquetMetadata(dataSource.getId(), decodedFooter.get(), fileDecryptionProperties);
+                }
+            }
+            catch (RuntimeException _) {
+                // Footer cache failures should not affect reads.
+                invalidateParquetFooterCache(parquetFooterCache, cacheKey);
+            }
+        }
+
         try {
             Optional<Slice> footerBytes = parquetFooterCache.get(cacheKey);
             if (footerBytes.isPresent()) {
@@ -110,14 +136,20 @@ public final class MetadataReader
         }
 
         Slice footerBytes = readFooterBytes(dataSource, options);
-        ParquetMetadata parquetMetadata = parseFooter(dataSource.getId(), dataSource.getEstimatedSize(), footerBytes, parquetWriteValidation, fileDecryptionProperties);
+        ParsedFooter parsedFooter = parseFooterWithCryptoMetadata(dataSource.getId(), dataSource.getEstimatedSize(), footerBytes, parquetWriteValidation, fileDecryptionProperties);
         try {
             parquetFooterCache.put(cacheKey, footerBytes);
+            // A plaintext footer with encrypted columns can be read without decryption
+            // properties, but its signature was not verified, so do not publish it.
+            if (useDecodedCache && (parsedFooter.decodedFooter().encryptionAlgorithm().isEmpty() || fileDecryptionProperties.isPresent())) {
+                estimateDecodedFooterRetainedSize(footerBytes).ifPresent(estimatedRetainedSize ->
+                        parquetFooterCache.putDecodedFooter(cacheKey, parsedFooter.decodedFooter(), estimatedRetainedSize));
+            }
         }
         catch (RuntimeException _) {
             // Footer cache failures should not affect reads.
         }
-        return parquetMetadata;
+        return parsedFooter.parquetMetadata();
     }
 
     public static ParquetMetadata readFooter(ParquetDataSource dataSource, DataSize footerReadSize, Optional<DataSize> maxFooterReadSize, Optional<ParquetWriteValidation> parquetWriteValidation, Optional<FileDecryptionProperties> fileDecryptionProperties)
@@ -179,6 +211,17 @@ public final class MetadataReader
         return buffer.slice(buffer.length() - completeFooterSize, completeFooterSize);
     }
 
+    private static OptionalLong estimateDecodedFooterRetainedSize(Slice footerBytes)
+    {
+        // Serialized bytes are not retained, but their length is a conservative sizing signal.
+        long estimatedRetainedSize = (long) footerBytes.length() * DECODED_FOOTER_RETAINED_SIZE_MULTIPLIER;
+        if (estimatedRetainedSize > Integer.MAX_VALUE) {
+            // EvictableCacheBuilder weighs entries as ints. Do not undercount oversized footers.
+            return OptionalLong.empty();
+        }
+        return OptionalLong.of(estimatedRetainedSize);
+    }
+
     private static void invalidateParquetFooterCache(ParquetFooterCache parquetFooterCache, ParquetFooterCacheKey cacheKey)
     {
         try {
@@ -189,7 +232,49 @@ public final class MetadataReader
         }
     }
 
+    private static ParquetMetadata createParquetMetadata(ParquetDataSourceId dataSourceId, DecodedParquetFooter decodedFooter, Optional<FileDecryptionProperties> fileDecryptionProperties)
+            throws ParquetCorruptionException
+    {
+        // Repeat the inexpensive plaintext policy check even though the policy is hashed
+        // into Iceberg's cache key. No per-read validation should depend on the first reader.
+        validatePlaintextFile(dataSourceId, decodedFooter.encryptionAlgorithm(), fileDecryptionProperties);
+        return new ParquetMetadata(decodedFooter.fileMetaData(), dataSourceId, createDecryptionContext(
+                dataSourceId, fileDecryptionProperties, decodedFooter.encryptionAlgorithm(), decodedFooter.keyMetadata()));
+    }
+
+    private static Optional<FileDecryptionContext> createDecryptionContext(
+            ParquetDataSourceId dataSourceId,
+            Optional<FileDecryptionProperties> fileDecryptionProperties,
+            Optional<EncryptionAlgorithm> encryptionAlgorithm,
+            Optional<byte[]> keyMetadata)
+    {
+        return encryptionAlgorithm.map(algorithm -> {
+            validateParquetCrypto(fileDecryptionProperties.isPresent(), dataSourceId, "fileDecryptionProperties cannot be null for encrypted metadata");
+            return new FileDecryptionContext(dataSourceId, fileDecryptionProperties.orElseThrow(), algorithm, keyMetadata);
+        });
+    }
+
+    private static void validatePlaintextFile(ParquetDataSourceId dataSourceId, Optional<EncryptionAlgorithm> encryptionAlgorithm, Optional<FileDecryptionProperties> fileDecryptionProperties)
+    {
+        if (encryptionAlgorithm.isEmpty() && fileDecryptionProperties.isPresent() && !fileDecryptionProperties.get().isPlaintextFilesAllowed()) {
+            throw new ParquetCryptoException("Applying decryptor on plaintext file: %s", dataSourceId);
+        }
+    }
+
     public static ParquetMetadata parseFooter(
+            ParquetDataSourceId dataSourceId,
+            long estimatedFileSize,
+            Slice footerBytes,
+            Optional<ParquetWriteValidation> parquetWriteValidation,
+            Optional<FileDecryptionProperties> fileDecryptionProperties)
+            throws IOException
+    {
+        return parseFooterWithCryptoMetadata(dataSourceId, estimatedFileSize, footerBytes, parquetWriteValidation, fileDecryptionProperties).parquetMetadata();
+    }
+
+    private record ParsedFooter(ParquetMetadata parquetMetadata, DecodedParquetFooter decodedFooter) {}
+
+    private static ParsedFooter parseFooterWithCryptoMetadata(
             ParquetDataSourceId dataSourceId,
             long estimatedFileSize,
             Slice footerBytes,
@@ -218,6 +303,8 @@ public final class MetadataReader
         SliceInput metadataStream = footerBytes.slice(footerBytes.length() - completeFooterSize, metadataLength).getInput();
 
         Optional<FileDecryptionContext> decryptionContext = Optional.empty();
+        Optional<EncryptionAlgorithm> encryptionAlgorithm = Optional.empty();
+        Optional<byte[]> keyMetadata = Optional.empty();
         Decryptor footerDecryptor = null;
         byte[] aad = null;
 
@@ -226,31 +313,31 @@ public final class MetadataReader
             validateParquetCrypto(fileDecryptionProperties.isPresent(), dataSourceId, "fileDecryptionProperties cannot be null when encryptedFooterMode is true");
             FileCryptoMetaData fileCryptoMetaData = readFileCryptoMetaData(metadataStream);
             validateParquetCrypto(fileCryptoMetaData != null, dataSourceId, "FileCryptoMetaData cannot be null when encryptedFooterMode is true");
-            decryptionContext = Optional.of(new FileDecryptionContext(dataSourceId, fileDecryptionProperties.get(), fileCryptoMetaData.getEncryption_algorithm(), Optional.ofNullable(fileCryptoMetaData.getKey_metadata())));
+            // PARE stores these inputs in FileCryptoMetaData, NOT in the decoded FileMetaData.
+            encryptionAlgorithm = Optional.of(fileCryptoMetaData.getEncryption_algorithm());
+            keyMetadata = Optional.ofNullable(fileCryptoMetaData.getKey_metadata());
+            decryptionContext = createDecryptionContext(dataSourceId, fileDecryptionProperties, encryptionAlgorithm, keyMetadata);
             footerDecryptor = decryptionContext.get().getFooterDecryptor();
             aad = AesCipherUtils.createFooterAAD(decryptionContext.get().getFileAad());
         }
 
         FileMetaData fileMetaData = readFileMetaData(metadataStream, footerDecryptor, aad);
-        if (!encryptedFooterMode && fileDecryptionProperties.isPresent()) {
-            if (!fileMetaData.isSetEncryption_algorithm()) {
-                // Plaintext file — detect files that were not encrypted by mistake
-                if (!fileDecryptionProperties.get().isPlaintextFilesAllowed()) {
-                    throw new ParquetCryptoException("Applying decryptor on plaintext file: %s", dataSourceId);
-                }
-            }
-            else {
-                // Footer is not encrypted, but some columns might be encrypted
-                decryptionContext = Optional.of(new FileDecryptionContext(dataSourceId, fileDecryptionProperties.get(), fileMetaData.getEncryption_algorithm(), Optional.ofNullable(fileMetaData.getFooter_signing_key_metadata())));
+        if (!encryptedFooterMode) {
+            encryptionAlgorithm = Optional.ofNullable(fileMetaData.getEncryption_algorithm());
+            keyMetadata = Optional.ofNullable(fileMetaData.getFooter_signing_key_metadata());
+            validatePlaintextFile(dataSourceId, encryptionAlgorithm, fileDecryptionProperties);
+            if (encryptionAlgorithm.isPresent() && fileDecryptionProperties.isPresent()) {
+                // Footer is not encrypted, but some columns might be encrypted.
+                decryptionContext = createDecryptionContext(dataSourceId, fileDecryptionProperties, encryptionAlgorithm, keyMetadata);
                 if (fileDecryptionProperties.get().isCheckFooterIntegrity()) {
-                    verifyFooterIntegrity(dataSourceId, metadataStream, decryptionContext.get(), metadataLength);
+                    verifyFooterIntegrity(dataSourceId, metadataStream, decryptionContext.orElseThrow(), metadataLength);
                 }
             }
         }
 
         ParquetMetadata parquetMetadata = new ParquetMetadata(fileMetaData, dataSourceId, decryptionContext);
         validateFileMetadata(dataSourceId, parquetMetadata.getFileMetaData(), parquetWriteValidation);
-        return parquetMetadata;
+        return new ParsedFooter(parquetMetadata, new DecodedParquetFooter(fileMetaData, encryptionAlgorithm, keyMetadata));
     }
 
     public static org.apache.parquet.column.statistics.Statistics<?> readStats(Optional<String> fileCreatedBy, Optional<Statistics> statisticsFromFile, PrimitiveType type)
