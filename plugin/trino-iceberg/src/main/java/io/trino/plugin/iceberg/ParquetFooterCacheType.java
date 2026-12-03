@@ -17,4 +17,5 @@ public enum ParquetFooterCacheType
 {
     NONE,
     MEMORY,
+    DECODED_MEMORY,
 }

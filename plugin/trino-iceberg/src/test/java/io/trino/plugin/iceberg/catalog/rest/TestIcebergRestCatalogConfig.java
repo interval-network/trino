@@ -42,11 +42,16 @@ public class TestIcebergRestCatalogConfig
                 .setSessionTimeout(new Duration(CatalogProperties.AUTH_SESSION_TIMEOUT_MS_DEFAULT, MILLISECONDS))
                 .setSocketTimeout(null)
                 .setConnectionTimeout(null)
+                .setMaxConnections(100)
+                .setMaxConnectionsPerRoute(100)
                 .setSecurity(IcebergRestCatalogConfig.Security.NONE)
                 .setVendedCredentialsEnabled(false)
                 .setViewEndpointsEnabled(true)
+                .setMetricsReportingEnabled(false)
                 .setCaseInsensitiveNameMatching(false)
                 .setCaseInsensitiveNameMatchingCacheTtl(new Duration(1, MINUTES))
+                .setTableCacheTtl(new Duration(0, SECONDS))
+                .setTableCacheMaxSize(1000)
                 .setHttpHeaders(List.of()));
     }
 
@@ -62,11 +67,16 @@ public class TestIcebergRestCatalogConfig
                 .put("iceberg.rest-catalog.session", "USER")
                 .put("iceberg.rest-catalog.connection-timeout", "180s")
                 .put("iceberg.rest-catalog.socket-timeout", "60s")
+                .put("iceberg.rest-catalog.max-connections", "400")
+                .put("iceberg.rest-catalog.max-connections-per-route", "300")
                 .put("iceberg.rest-catalog.session-timeout", "100ms")
                 .put("iceberg.rest-catalog.vended-credentials-enabled", "true")
                 .put("iceberg.rest-catalog.view-endpoints-enabled", "false")
+                .put("iceberg.rest-catalog.metrics-reporting-enabled", "true")
                 .put("iceberg.rest-catalog.case-insensitive-name-matching", "true")
                 .put("iceberg.rest-catalog.case-insensitive-name-matching.cache-ttl", "3m")
+                .put("iceberg.rest-catalog.table-cache-ttl", "5s")
+                .put("iceberg.rest-catalog.table-cache-max-size", "50")
                 .put("iceberg.rest-catalog.http-headers", "Polaris-Realm: default-realm")
                 .buildOrThrow();
 
@@ -78,12 +88,17 @@ public class TestIcebergRestCatalogConfig
                 .setSessionType(IcebergRestCatalogConfig.SessionType.USER)
                 .setConnectionTimeout(new Duration(180, SECONDS))
                 .setSocketTimeout(new Duration(60, SECONDS))
+                .setMaxConnections(400)
+                .setMaxConnectionsPerRoute(300)
                 .setSessionTimeout(new Duration(100, MILLISECONDS))
                 .setSecurity(IcebergRestCatalogConfig.Security.OAUTH2)
                 .setVendedCredentialsEnabled(true)
                 .setViewEndpointsEnabled(false)
+                .setMetricsReportingEnabled(true)
                 .setCaseInsensitiveNameMatching(true)
                 .setCaseInsensitiveNameMatchingCacheTtl(new Duration(3, MINUTES))
+                .setTableCacheTtl(new Duration(5, SECONDS))
+                .setTableCacheMaxSize(50)
                 .setHttpHeaders(List.of("Polaris-Realm: default-realm"));
 
         assertFullMapping(properties, expected);
